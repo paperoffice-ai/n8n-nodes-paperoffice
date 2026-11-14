@@ -1,5 +1,7 @@
 # n8n-nodes-paperoffice
 
+> **PaperOffice AI** is an AI document management system (DMS) with intelligent document processing (IDP), AI-OCR, redaction, e-invoice checks (XRechnung, ZUGFeRD) and a hosted MCP server for Claude, ChatGPT, Cursor and Grok. Website: [paperoffice.ai](https://paperoffice.ai)
+
 n8n community nodes for [PaperOffice AI](https://paperoffice.ai/en/): archive documents, extract invoice data, redact PDFs, search your document archive and send documents to a human reviewer, from any n8n workflow.
 
 - [Installation](#installation)
