@@ -5,12 +5,23 @@ import type {
 	IHttpRequestOptions,
 	ILoadOptionsFunctions,
 	IPollFunctions,
+	IHookFunctions,
 	JsonObject,
 } from 'n8n-workflow';
 import { NodeApiError, sleep } from 'n8n-workflow';
-import { API_BASE, API_HOST, formatError, isFinal, jobStatusOf, keyHint } from './shared';
+import {
+	API_BASE,
+	API_HOST,
+	bodyProblem,
+	decide429,
+	errorDetails,
+	formatError,
+	isFinal,
+	jobStatusOf,
+	keyHint,
+} from './shared';
 
-type Ctx = IExecuteFunctions | ILoadOptionsFunctions | IPollFunctions;
+type Ctx = IExecuteFunctions | ILoadOptionsFunctions | IPollFunctions | IHookFunctions;
 
 export interface ApiResponse {
 	status: number;
@@ -19,9 +30,22 @@ export interface ApiResponse {
 	headers?: IDataObject;
 }
 
+function headerValue(headers: IDataObject | undefined, name: string): unknown {
+	if (!headers) return undefined;
+	const wanted = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === wanted) return value;
+	}
+	return undefined;
+}
+
 /**
  * One call to the PaperOffice AI API with the node's credential.
  * Errors carry the API message and error code; 401/403 explain where to create a key.
+ * 402 uses the fixed plan text (PLAN_402), never the server text.
+ * 429: with Retry-After of at most 120 seconds the request is sent once more after that wait;
+ * otherwise (or with retry429: false, as in poll triggers) it fails at once with a clear message.
+ * successFalse: also treat HTTP 200 with success:false as an error (helpdesk and CRM endpoints).
  */
 export async function apiRequest(
 	this: Ctx,
@@ -34,6 +58,8 @@ export async function apiRequest(
 		headers?: IDataObject;
 		binary?: boolean;
 		timeout?: number;
+		retry429?: boolean;
+		successFalse?: boolean;
 	} = {},
 ): Promise<ApiResponse> {
 	const request: IHttpRequestOptions = {
@@ -63,12 +89,22 @@ export async function apiRequest(
 		}
 	}
 	if (options.binary) request.encoding = 'arraybuffer';
-	const response = (await this.helpers.httpRequestWithAuthentication.call(this, 'paperOfficeAiApi', request)) as {
-		statusCode: number;
-		body: unknown;
-		headers: IDataObject;
-	};
-	const status = Number(response.statusCode || 0);
+	type RawResponse = { statusCode: number; body: unknown; headers: IDataObject };
+	let response = (await this.helpers.httpRequestWithAuthentication.call(this, 'paperOfficeAiApi', request)) as RawResponse;
+	let status = Number(response.statusCode || 0);
+	let resent = 0;
+	let rateMessage = '';
+	while (status === 429) {
+		const decision = decide429(headerValue(response.headers, 'retry-after'), resent, options.retry429 !== false);
+		if (!decision.retry) {
+			rateMessage = decision.message;
+			break;
+		}
+		await sleep(decision.waitMs);
+		resent++;
+		response = (await this.helpers.httpRequestWithAuthentication.call(this, 'paperOfficeAiApi', request)) as RawResponse;
+		status = Number(response.statusCode || 0);
+	}
 	if (options.binary && status >= 200 && status < 300) {
 		return { status, body: {}, raw: Buffer.from(response.body as ArrayBuffer), headers: response.headers };
 	}
@@ -89,10 +125,11 @@ export async function apiRequest(
 	} else if (response.body && typeof response.body === 'object') {
 		body = response.body as IDataObject;
 	}
-	if (status >= 400 || body.status === 'error') {
-		const hint = keyHint(status);
-		throw new NodeApiError(this.getNode(), body as JsonObject, {
-			message: hint || formatError(body, status),
+	const problem = options.successFalse && status < 400 ? bodyProblem(body, status) : '';
+	if (status >= 400 || body.status === 'error' || problem) {
+		const message = keyHint(status, body) || rateMessage || problem || formatError(body, status);
+		throw new NodeApiError(this.getNode(), errorDetails(body, status, message) as JsonObject, {
+			message,
 			httpCode: String(status),
 		});
 	}

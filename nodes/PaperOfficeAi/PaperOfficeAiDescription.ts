@@ -1,6 +1,7 @@
 import type { INodeProperties } from 'n8n-workflow';
+import { appResourceOptions } from './AppsDescription';
 
-const PAID = 'No specific plan is required. Usage is billed to your PaperOffice AI account as usual.';
+const PAID = 'No specific plan is required.';
 
 const show = (resource: string, operation: string[]) => ({ show: { resource: [resource], operation } });
 
@@ -14,7 +15,8 @@ export const resourceProperty: INodeProperties = {
 		{ name: 'Document AI', value: 'documentAi' },
 		{ name: 'Human Review', value: 'humanReview' },
 		{ name: 'Workspace', value: 'workspace' },
-	],
+		...appResourceOptions,
+	].sort((a, b) => a.name.localeCompare(b.name)),
 	default: 'document',
 };
 
@@ -179,7 +181,7 @@ export const documentFields: INodeProperties[] = [
 					{ name: 'Workspace Default', value: '' },
 				],
 				default: '',
-				description: 'Automatic AI-DMS analysis after upload (paid). Empty uses the workspace setting.',
+				description: 'Automatic AI-DMS analysis after upload. Empty uses the workspace setting.',
 			},
 		],
 	},
@@ -412,5 +414,6 @@ export const notices: INodeProperties[] = [
 		name: 'paidNotice',
 		type: 'notice',
 		default: '',
+		displayOptions: { show: { resource: ['document', 'documentAi', 'humanReview', 'workspace'] } },
 	},
 ];

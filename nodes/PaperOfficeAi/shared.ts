@@ -28,20 +28,120 @@ export function messageOf(data: unknown): string {
 	return fallback;
 }
 
+/**
+ * Fixed text for HTTP 402, used instead of the server text, which may name amounts.
+ * Same sentence as PLAN_402 in the PaperOffice AI app for Zapier.
+ */
+export const PLAN_402 = 'Your PaperOffice AI account cannot run this step. Check your plan in PaperOffice AI.';
+
+/** Error code only when it looks like a code (no free text that could carry numbers or amounts). */
+function codeLike(code: string): string {
+	return /^[A-Z][A-Z0-9_]{2,40}$/.test(code) ? code : '';
+}
+
 export function formatError(data: unknown, status?: number | string): string {
 	const obj = data && typeof data === 'object' ? (data as IDataObject) : {};
-	const code = clean(obj.code) || clean(obj.error_code);
+	const errCode = codeLike(clean(obj.error));
+	const code = clean(obj.code) || clean(obj.error_code) || (errCode && messageOf(data) !== errCode ? errCode : '');
+	if (Number(status) === 402) {
+		const safe = codeLike(code);
+		return '[402] ' + PLAN_402 + (safe ? ' (error code: ' + safe + ')' : '');
+	}
 	let out = '[' + (status || 'error') + '] ' + messageOf(data);
 	if (code) out += ' (error code: ' + code + ')';
 	if (obj.job_id) out += ' (job ID: ' + clean(obj.job_id) + ')';
 	return out;
 }
 
-export function keyHint(status: number): string {
-	if (status === 401 || status === 403) {
-		return 'PaperOffice AI rejected the API key (HTTP ' + status + '). Create a User token (po_ut_…) under Account → API: ' + KEY_PAGE;
+/**
+ * The error object handed to NodeApiError. n8n copies message and description from it into the error view,
+ * so for 402 and 429 only the fixed text goes in, never the server text.
+ */
+export function errorDetails(data: unknown, status: number, message: string): IDataObject {
+	if (status === 402 || status === 429) {
+		const obj = data && typeof data === 'object' ? (data as IDataObject) : {};
+		const safe = codeLike(clean(obj.code) || clean(obj.error_code));
+		return safe ? { message, code: safe } : { message };
 	}
-	return '';
+	return data && typeof data === 'object' ? (data as IDataObject) : { message };
+}
+
+/** Longest Retry-After (seconds) that the node waits for before it sends a request once more. */
+export const RETRY_AFTER_MAX_SECONDS = 120;
+
+export const RATE_LIMIT_MESSAGE =
+	'[429] PaperOffice AI refused the request and did not ask for a short wait. The account may have no credits left, or the IP address may be temporarily blocked. Check the account in PaperOffice AI and try again later.';
+
+/** Retry-After as seconds (number of seconds or HTTP date). Missing or invalid gives null. */
+export function parseRetryAfter(value: unknown, nowMs: number = Date.now()): number | null {
+	const raw = Array.isArray(value) ? value[0] : value;
+	const text = clean(raw);
+	if (!text) return null;
+	if (/^[0-9]+$/.test(text)) return Number(text);
+	if (/^[0-9]+\.[0-9]+$/.test(text)) return Math.ceil(Number(text));
+	// An HTTP date always names weekday and month; bare numbers like "-5" are invalid, not a date
+	if (!/[A-Za-z]{3}/.test(text)) return null;
+	const at = Date.parse(text);
+	if (!Number.isFinite(at)) return null;
+	return Math.max(0, Math.ceil((at - nowMs) / 1000));
+}
+
+export interface RateLimitDecision {
+	retry: boolean;
+	waitMs: number;
+	message: string;
+}
+
+/**
+ * What to do with an HTTP 429.
+ * - Retry-After present and at most 120 s, first attempt, resend allowed: wait that long and send once more.
+ * - Anything else: no resend, throw with a clear message.
+ * attempt = number of resends already made for this request (0 or 1). Poll triggers pass allowRetry = false,
+ * so a poll makes at most one request per endpoint.
+ */
+export function decide429(retryAfter: unknown, attempt: number, allowRetry = true, nowMs: number = Date.now()): RateLimitDecision {
+	const seconds = parseRetryAfter(retryAfter, nowMs);
+	const shortWait = seconds !== null && seconds <= RETRY_AFTER_MAX_SECONDS;
+	if (shortWait && allowRetry && attempt < 1) {
+		return { retry: true, waitMs: (seconds as number) * 1000, message: '' };
+	}
+	if (shortWait && attempt >= 1) {
+		return {
+			retry: false,
+			waitMs: 0,
+			message:
+				'[429] PaperOffice AI refused the request again after a wait of ' + seconds + ' seconds. The account may have no credits left, or the IP address may be temporarily blocked. Check the account in PaperOffice AI and try again later.',
+		};
+	}
+	if (shortWait) {
+		return {
+			retry: false,
+			waitMs: 0,
+			message: '[429] PaperOffice AI asked to wait ' + seconds + ' seconds. The trigger does not resend within the same poll; the next poll tries again.',
+		};
+	}
+	return { retry: false, waitMs: 0, message: RATE_LIMIT_MESSAGE };
+}
+
+/** Error code from an API body (`code`, `error_code`, or `error` when it looks like a code). */
+export function apiCodeOf(data: unknown): string {
+	const obj = data && typeof data === 'object' ? (data as IDataObject) : {};
+	return codeLike(clean(obj.code)) || codeLike(clean(obj.error_code)) || codeLike(clean(obj.error));
+}
+
+/** Codes that really mean "the key is missing, wrong or of the wrong type". */
+export const KEY_CODES = /^(AUTH_|AUTHENTICATION_|NOT_AUTHENTICATED$|UNAUTHORI[SZ]ED$|TOKEN_|INVALID_(API_)?(KEY|TOKEN)|API_KEY_)/;
+
+/**
+ * Key hint for 401, and for 403 only when the API names no code or a key code.
+ * A 403 with another code (for example PLAN_REQUIRED, INBOUND_MAIL_NOT_ENABLED, MODULE_ACCESS_DENIED)
+ * returns '' so that formatError shows the server message and the code.
+ */
+export function keyHint(status: number, data?: unknown): string {
+	if (status !== 401 && status !== 403) return '';
+	const code = apiCodeOf(data);
+	if (status === 403 && code && !KEY_CODES.test(code)) return '';
+	return 'PaperOffice AI rejected the API key (HTTP ' + status + '). Create a User token (po_ut_…) under Account → API: ' + KEY_PAGE + (code ? ' (error code: ' + code + ')' : '');
 }
 
 export function jobStatusOf(data: unknown): string {
@@ -235,4 +335,106 @@ export function withoutBilling(data: IDataObject): IDataObject {
 		out[key] = value;
 	}
 	return out;
+}
+
+// ── Helpers for the apps added in 0.3.0 (ported from the PaperOffice AI app 1.6.0 for Zapier) ──
+
+/**
+ * Helpdesk and CRM endpoints report many errors with HTTP 200 and success:false.
+ * Returns the error text, or '' when the body is fine.
+ */
+export function bodyProblem(data: unknown, status?: number): string {
+	if (!data || typeof data !== 'object' || Buffer.isBuffer(data)) return '';
+	const obj = data as IDataObject;
+	if (obj.success === false || obj.status === 'error') return formatError(obj, status || 200);
+	return '';
+}
+
+/** Only values that are set. Strings are trimmed, empty strings are dropped, numbers stay numbers. */
+export function compact(obj: IDataObject | undefined): IDataObject {
+	const out: IDataObject = {};
+	for (const [key, value] of Object.entries(obj || {})) {
+		if (value === undefined || value === null) continue;
+		if (typeof value === 'string' && value.trim() === '') continue;
+		out[key] = typeof value === 'string' ? value.trim() : value;
+	}
+	return out;
+}
+
+/** Poll ID: "new" events use the stable ID; "updated" events use ID + change time, so every change is reported once. */
+export function pollId(item: IDataObject | undefined, idKey: string, changedKey?: string): string {
+	const raw = item ? item[idKey] : undefined;
+	const id = raw !== undefined && raw !== null ? String(raw) : '';
+	if (!id) return '';
+	if (!changedKey) return id;
+	const changed = clean((item as IDataObject)[changedKey] || (item as IDataObject).created_at || '');
+	return changed ? id + '@' + changed : id;
+}
+
+/** Objects from a list, each with its poll ID in _pollId. Items without an ID are dropped. */
+export function rows(list: unknown, idKey: string, changedKey?: string): IDataObject[] {
+	return (Array.isArray(list) ? list : [])
+		.filter((item): item is IDataObject => !!item && typeof item === 'object' && !Array.isArray(item))
+		.map((item) => ({ ...item, _pollId: pollId(item, idKey, changedKey) }))
+		.filter((item) => item._pollId);
+}
+
+/** Key/value object, or JSON text of an object. */
+export function objectFrom(value: unknown, label?: string): IDataObject {
+	if (value === undefined || value === null || value === '') return {};
+	if (typeof value === 'object' && !Array.isArray(value)) return value as IDataObject;
+	try {
+		const parsed: unknown = JSON.parse(String(value));
+		if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as IDataObject;
+	} catch {
+		// error below
+	}
+	throw new Error((label || 'The field') + ' must be a JSON object, for example {"name": "Ada"}.');
+}
+
+/** Array, JSON text of an array, or a comma-separated list. */
+export function arrayFrom(value: unknown, label?: string): unknown[] {
+	if (Array.isArray(value)) return value;
+	if (value === undefined || value === null || value === '') return [];
+	const text = String(value).trim();
+	if (text.startsWith('[')) {
+		try {
+			const parsed: unknown = JSON.parse(text);
+			if (Array.isArray(parsed)) return parsed;
+		} catch {
+			// error below
+		}
+		throw new Error((label || 'The field') + ' must be a JSON array.');
+	}
+	return text
+		.split(',')
+		.map((part) => part.trim())
+		.filter(Boolean);
+}
+
+export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+	if (value === undefined || value === null || value === '') return fallback;
+	const n = Number(value);
+	if (!Number.isFinite(n)) return fallback;
+	return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+/** File name from a Content-Disposition header, always ending in .pdf. */
+export function pdfName(disposition: unknown, fallback: string): string {
+	const text = clean(Array.isArray(disposition) ? disposition[0] : disposition);
+	let name = '';
+	const star = /filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i.exec(text);
+	if (star) {
+		try {
+			name = decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''));
+		} catch {
+			name = '';
+		}
+	}
+	if (!name) {
+		const plain = /filename\s*=\s*("?)([^";]+)\1/i.exec(text);
+		if (plain) name = plain[2].trim();
+	}
+	name = name.replace(/[\\/]/g, '_') || fallback;
+	return /\.pdf$/i.test(name) ? name : name + '.pdf';
 }

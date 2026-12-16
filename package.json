@@ -1,7 +1,7 @@
 {
 	"name": "@paperoffice-ai/n8n-nodes-paperoffice",
-	"version": "0.1.2",
-	"description": "n8n nodes for PaperOffice AI: archive documents, extract invoice data, redact PDFs, search your document archive and queue documents for human review.",
+	"version": "0.3.3",
+	"description": "n8n nodes for PaperOffice AI: archive documents, extract invoice data, redact PDFs, queue human reviews, and work with capture, invoices, compliance, helpdesk, CRM, analytics and forms.",
 	"license": "MIT",
 	"homepage": "https://paperoffice.ai/en/",
 	"keywords": [
@@ -49,7 +49,8 @@
 		],
 		"nodes": [
 			"dist/nodes/PaperOfficeAi/PaperOfficeAi.node.js",
-			"dist/nodes/PaperOfficeAiTrigger/PaperOfficeAiTrigger.node.js"
+			"dist/nodes/PaperOfficeAiTrigger/PaperOfficeAiTrigger.node.js",
+			"dist/nodes/PaperOfficeAiConversationTrigger/PaperOfficeAiConversationTrigger.node.js"
 		]
 	},
 	"devDependencies": {

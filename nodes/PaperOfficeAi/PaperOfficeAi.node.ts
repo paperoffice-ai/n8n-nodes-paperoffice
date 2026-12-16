@@ -9,7 +9,11 @@ import type {
 	JsonObject,
 } from 'n8n-workflow';
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
+import { collectInput, findOperation, plain } from './apps';
+import type { AppOperation } from './apps';
+import { appFields, appNotices, appOperationProperties } from './AppsDescription';
 import { apiRequest, waitForJob } from './GenericFunctions';
+import { getComplianceServices, getMeetingTypes, getWorkspaces } from './LoadOptions';
 import {
 	documentAiFields,
 	documentFields,
@@ -19,13 +23,17 @@ import {
 	resourceProperty,
 } from './PaperOfficeAiDescription';
 import {
+	bodyProblem,
 	buildMultipart,
 	clean,
+	compact,
 	flatFields,
+	formatError,
 	isFinal,
 	isPdf,
 	jobStatusOf,
 	mapInvoice,
+	pdfName,
 	redactedName,
 	redactedPdfUrl,
 	redactStats,
@@ -44,7 +52,8 @@ export class PaperOfficeAi implements INodeType {
 		group: ['transform'],
 		version: [1],
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
-		description: 'Archive documents, extract invoice data, redact PDFs, search your archive and queue documents for human review',
+		description:
+			'Archive documents, extract invoice data, redact PDFs, queue human reviews, and work with capture, invoices, compliance, helpdesk, CRM, analytics, forms and appointments',
 		defaults: { name: 'PaperOffice AI' },
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
@@ -52,23 +61,21 @@ export class PaperOfficeAi implements INodeType {
 		credentials: [{ name: 'paperOfficeAiApi', required: true }],
 		properties: [
 			...notices,
+			...appNotices,
 			resourceProperty,
 			...operationProperties,
+			...appOperationProperties,
 			...documentFields,
 			...documentAiFields,
 			...humanReviewFields,
+			...appFields,
 		],
 	};
 
 	methods = {
 		loadOptions: {
-			async getWorkspaces(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				const res = await apiRequest.call(this, 'GET', '/documents/workspaces-list', { qs: { take: 200 } });
-				const list = (res.body.workspaces || res.body.data || []) as IDataObject[];
-				return list
-					.filter((w) => w && w.id !== undefined)
-					.map((w) => ({ name: clean(w.name) || 'Workspace ' + clean(w.id), value: Number(w.id) }));
-			},
+			getWorkspaces,
+			getMeetingTypes,
 			async getAgents(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
 				const res = await apiRequest.call(this, 'GET', '/hitl_config/list');
 				const list = (res.body.data || res.body.configs || []) as IDataObject[];
@@ -76,6 +83,7 @@ export class PaperOfficeAi implements INodeType {
 					.filter((a) => a && a.uuid)
 					.map((a) => ({ name: clean(a.name) || clean(a.uuid), value: clean(a.uuid) }));
 			},
+			getComplianceServices,
 		},
 	};
 
@@ -218,6 +226,13 @@ export class PaperOfficeAi implements INodeType {
 					const res = await apiRequest.call(this, 'GET', '/documents/workspaces-list', { qs: { take: limit } });
 					const list = (res.body.workspaces || res.body.data || []) as IDataObject[];
 					pushJson(list.slice(0, limit).map((w) => withoutBilling(w)));
+				} else {
+					const op = findOperation(resource, operation);
+					if (op) {
+						const result = await runAppOperation.call(this, op, i);
+						if (Array.isArray(result)) pushJson(result);
+						else returnData.push(result);
+					}
 				}
 			} catch (error) {
 				if (this.continueOnFail()) {
@@ -343,4 +358,47 @@ async function presentRedaction(this: IExecuteFunctions, job: IDataObject, i: nu
 		binary: { [out]: binary },
 		pairedItem: { item: i },
 	};
+}
+
+/** Runs one of the operations added in 0.3.0 (specs in apps.ts). */
+async function runAppOperation(this: IExecuteFunctions, op: AppOperation, i: number): Promise<IDataObject[] | INodeExecutionData> {
+	const collection = op.fields.some((f) => !f.required && !f.top)
+		? (this.getNodeParameter(op.collection || 'additionalFields', i, {}) as IDataObject)
+		: {};
+	const input = collectInput(op.fields, (name, fallback) => this.getNodeParameter(name, i, fallback), collection);
+	let request;
+	try {
+		request = op.build(input);
+	} catch (error) {
+		throw new NodeOperationError(this.getNode(), (error as Error).message, { itemIndex: i });
+	}
+	if (op.pdf) {
+		const res = await apiRequest.call(this, request.method, request.path, {
+			body: Buffer.from(JSON.stringify(compact(request.body))),
+			headers: { 'Content-Type': 'application/json', Accept: 'application/pdf, application/json' },
+			binary: true,
+			timeout: 120000,
+		});
+		const buffer = res.raw as Buffer;
+		if (!isPdf(buffer)) {
+			let data: IDataObject = {};
+			try {
+				data = JSON.parse(buffer.toString('utf8')) as IDataObject;
+			} catch {
+				data = {};
+			}
+			const message = bodyProblem(data, res.status) || formatError(data, res.status) || 'PaperOffice AI did not return a PDF.';
+			throw new NodeOperationError(this.getNode(), message, { itemIndex: i });
+		}
+		const fileName = pdfName(res.headers && res.headers['content-disposition'], op.pdf);
+		const out = this.getNodeParameter('outputBinaryPropertyName', i) as string;
+		const binary = await this.helpers.prepareBinaryData(buffer, fileName, 'application/pdf');
+		return { json: { fileName, fileSize: buffer.length }, binary: { [out]: binary }, pairedItem: { item: i } };
+	}
+	const res = await apiRequest.call(this, request.method, request.path, {
+		qs: request.qs,
+		body: request.body,
+		successFalse: true,
+	});
+	return op.shape(res.body, input).map(plain);
 }
